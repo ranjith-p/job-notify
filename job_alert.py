@@ -9,6 +9,8 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 import requests
 
+import jd_store
+
 ADZUNA_APP_ID = os.environ["ADZUNA_APP_ID"]
 ADZUNA_APP_KEY = os.environ["ADZUNA_APP_KEY"]
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -40,6 +42,12 @@ _DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b"
 _DEFAULT_GROQ_CALL_PACING_SECONDS = 8
 _DEFAULT_MAX_JOBS_SCORED_PER_RUN = 60
 _DEFAULT_MAX_DESCRIPTION_CHARS = 2000
+# Safety ceiling for the text handed to the scorer. Scoring now uses the
+# FULL fetched JD (see enrich_description) instead of the old
+# MAX_DESCRIPTION_CHARS window, but an unbounded page extraction still
+# shouldn't be able to blow up the Groq token budget on a pathological
+# posting, so the full text is capped at this many chars.
+MAX_SCORING_CHARS = 12000
 # A job's TITLE must contain at least one of these (whole word/phrase,
 # case-insensitive) to be worth spending an LLM call on. Adzuna's
 # what_phrase search matches the title OR the description, so a "Sales
@@ -462,22 +470,28 @@ def detect_hard_german(text: str, before: int = 60, after: int = 40) -> str:
 
 def enrich_description(job: dict) -> dict:
     """
-    Return {"description": <windowed text for match-score/years-exp>,
-             "german_context": <focused German-mention excerpts, or ""
-             if none found anywhere on the full page>}.
+    Return {"description": <text handed to the scorer>,
+            "full_text": <the best complete JD text obtained this run>,
+            "german_context": <focused German-mention excerpts, or ""
+            if none found anywhere on the full page>}.
 
     Adzuna's API 'description' field is frequently a truncated snippet —
     even when it LOOKS reasonably long, it can still cut off before
     reaching requirements near the bottom of a posting. So we always
-    attempt to fetch the full posting page. The 'description' window is
-    still capped at MAX_DESCRIPTION_CHARS (for match-scoring token cost),
-    but 'german_context' is extracted from the FULL page separately — see
+    attempt to fetch the full posting page. When that succeeds,
+    'full_text' is the complete JD: the page's JSON-LD JobPosting
+    description when one is found, else an anchored extraction from the
+    cleaned page text capped at MAX_SCORING_CHARS. 'description' (what
+    the scorer sees) is that same full text subject to the
+    MAX_SCORING_CHARS safety ceiling — scoring no longer sees just a
+    MAX_DESCRIPTION_CHARS window of the posting. 'german_context' is
+    extracted from the FULL page separately — see
     extract_german_mentions — decoupling the German check entirely from
     that token budget.
 
-    Falls back to the original snippet / empty german_context on any
-    failure — this must never raise, since a fetch failure shouldn't
-    block scoring or sending the job.
+    Falls back to the original snippet for every field on any failure —
+    this must never raise, since a fetch failure shouldn't block scoring
+    or sending the job.
     """
     description = job.get("description", "") or ""
     url = job.get("redirect_url", "")
@@ -485,10 +499,11 @@ def enrich_description(job: dict) -> dict:
     # Fallback scan against whatever we have, in case the fetch below
     # fails entirely — better than no German check at all.
     full_text_for_scan = description
-    windowed_description = description
+    full_text = description
 
     if not url:
-        return {"description": windowed_description,
+        return {"description": description,
+                "full_text": full_text,
                 "german_context": extract_german_mentions(full_text_for_scan)}
 
     if "linkedin.com" in url.lower():
@@ -512,11 +527,10 @@ def enrich_description(job: dict) -> dict:
         jsonld_desc = extract_jsonld_job_description(resp.text)
         if jsonld_desc and len(jsonld_desc) > len(description):
             full_text_for_scan = jsonld_desc
-            windowed_description = _extract_relevant_window(jsonld_desc, 0, MAX_DESCRIPTION_CHARS)
+            full_text = jsonld_desc
             print(f"DEBUG found JSON-LD JobPosting description for "
-                  f"'{job.get('title')}' ({len(windowed_description)} chars "
-                  f"used for scoring, {len(full_text_for_scan)} chars scanned "
-                  f"for German mentions)")
+                  f"'{job.get('title')}' ({len(full_text)} chars, "
+                  f"used in full for scoring and archiving)")
         else:
             # Strategy 2: anchor-based text extraction from the raw page.
             text = _clean_html_fragment(resp.text)
@@ -526,26 +540,31 @@ def enrich_description(job: dict) -> dict:
             anchor = description[50:150].strip() if len(description) > 150 else description.strip()
             idx = text.find(anchor) if anchor else -1
 
-            candidate = _extract_relevant_window(text, idx, MAX_DESCRIPTION_CHARS)
+            candidate = _extract_relevant_window(text, idx, MAX_SCORING_CHARS)
             if idx != -1:
                 print(f"DEBUG anchor found for '{job.get('title')}' at index "
-                      f"{idx}; extracted window prioritizing requirements "
-                      f"section ({len(candidate)} chars for scoring, "
+                      f"{idx}; extracted anchored text prioritizing "
+                      f"requirements section ({len(candidate)} chars, "
                       f"{len(full_text_for_scan)} chars scanned for German)")
             else:
                 print(f"DEBUG anchor NOT found for '{job.get('title')}'; "
-                      f"extracted window from start of page ({len(candidate)} "
-                      f"chars for scoring, {len(full_text_for_scan)} chars "
-                      f"scanned for German)")
+                      f"extracted text from start of page ({len(candidate)} "
+                      f"chars, {len(full_text_for_scan)} chars scanned "
+                      f"for German)")
 
             if len(candidate) > len(description):
-                windowed_description = candidate
+                full_text = candidate
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING full-JD fetch failed for '{job.get('title')}': {exc}",
               file=sys.stderr)
 
     german_context = extract_german_mentions(full_text_for_scan)
-    return {"description": windowed_description, "german_context": german_context}
+    if len(full_text) > MAX_SCORING_CHARS:
+        scoring_text = _extract_relevant_window(full_text, 0, MAX_SCORING_CHARS)
+    else:
+        scoring_text = full_text
+    return {"description": scoring_text, "full_text": full_text,
+            "german_context": german_context}
 
 
 def format_posted_time(created: str) -> str:
@@ -996,6 +1015,7 @@ def run() -> None:
         # score_job_match, so its time counts toward the cooldown.
         enriched = enrich_description(job)
         description = enriched["description"]
+        full_text = enriched["full_text"]
         german_context = enriched["german_context"]
         print(f"DEBUG scoring '{job.get('title')}' with description "
               f"length {len(description)} chars, german_context "
@@ -1024,6 +1044,21 @@ def run() -> None:
         consecutive_failures = 0
         funnel["scored"] += 1
         resolve(job)
+
+        # Archive the full JD for every scored job — including ones the
+        # German/score filters below are about to drop. Best-effort:
+        # save_jd never raises and no-ops when JD archiving isn't
+        # configured for this run.
+        jd_store.save_jd(
+            job_id=str(job.get("id", "")),
+            title=job.get("title", ""),
+            company=(job.get("company") or {}).get("display_name", ""),
+            location=(job.get("location") or {}).get("display_name", ""),
+            url=job.get("redirect_url", ""),
+            source="adzuna",
+            score=match.get("match_score"),
+            full_text=full_text,
+        )
 
         # Safety net: the small model sometimes reports "plus" although a
         # mention clearly says fluent/required. Trust the local check.

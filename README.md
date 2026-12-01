@@ -124,6 +124,38 @@ it has no history, quietly records everything currently open as "already
 known," and sends you one short confirmation message instead of a flood.
 From the next run on, you'll only be alerted about genuinely new postings.
 
+## JD archive (optional)
+
+Every job that gets scored — including ones the filters drop — has its
+full job description archived as a Markdown file, destined for the
+separate [job-hunt-data](https://github.com/ranjith-p/job-hunt-data)
+repo, under `jd_texts/<job_id>.md`. Each file is a small header (job ID,
+title, company, location, URL, source, capture time, and the match
+score when one was produced) followed by the complete posting text, in
+the same format the LinkedIn scans use, so downstream tooling can
+consume the files unchanged. Files are write-once: a job that is
+already archived is never overwritten.
+
+It works in two halves. During a run, the alert scripts write the
+files into a local staging folder, `jd_archive/` (git-ignored, never
+committed to this repo). Afterwards, a small standalone script,
+`push_jds.py`, clones job-hunt-data, copies in any files its
+`jd_texts/` does not already have, and commits and pushes them as
+`job-notify JDs: +N new`.
+
+This is entirely opt-in and activates only when the workflow can write
+to that repo:
+
+1. Create a fine-grained personal access token scoped to the
+   **job-hunt-data** repo with **Contents: read and write** permission.
+2. Add it to this repo's secrets as `JOB_HUNT_DATA_TOKEN`.
+
+With the secret present, `push_jds.py` carries each run's new files
+into job-hunt-data. Without the secret, `push_jds.py` is a no-op and
+the workflows behave exactly as before. Archiving is best-effort by
+design: a failure to save or push a JD never blocks an alert or a
+state update.
+
 ## Steps to set it up
 
 Don't worry if you've never touched code before — every step below is

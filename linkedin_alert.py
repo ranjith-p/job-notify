@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+import jd_store
 
 TELEGRAM_BOT_TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -479,13 +480,17 @@ def extract_german_mentions(text: str, context_chars: int = 150, max_mentions: i
 
 
 def enrich_description(job: dict) -> dict:
-    """Return {"description": <windowed text for scoring>, "german_context":
+    """Return {"description": <windowed text for scoring>, "full_text":
+    <the full fetched LinkedIn description, untruncated>, "german_context":
     <focused German-mention excerpts, or "" if none found>}. Never raises -
-    falls back to empty strings on any fetch failure."""
+    falls back to empty strings on any fetch failure. The scoring window
+    is unchanged; "full_text" exists so the JD archive (jd_store) can
+    persist the complete posting instead of the window."""
     full_text = fetch_job_full_text(job["id"])
     description = _extract_relevant_window(full_text, MAX_DESCRIPTION_CHARS) if full_text else ""
     german_context = extract_german_mentions(full_text)
-    return {"description": description, "german_context": german_context}
+    return {"description": description, "german_context": german_context,
+            "full_text": full_text}
 
 
 
@@ -785,6 +790,21 @@ def run() -> None:
             print(f"WARNING scoring failed for '{job['title']}': {exc}", file=sys.stderr)
             match = {"match_score": None, "match_reason": "",
                      "german_requirement": "Unknown", "years_experience": "Not mentioned"}
+
+        # Archive the full JD for every scored job — including ones the
+        # German/score filters below are about to drop. Best-effort:
+        # save_jd never raises and no-ops when JD archiving isn't
+        # configured for this run.
+        jd_store.save_jd(
+            job_id=str(job.get("id", "")),
+            title=job.get("title", ""),
+            company=job.get("company") or "",
+            location=job.get("location") or "",
+            url=job.get("url", ""),
+            source="linkedin",
+            score=match.get("match_score"),
+            full_text=enriched.get("full_text", ""),
+        )
 
         if is_hard_german_requirement(match.get("german_requirement", "")):
             print(f"Skipped (requires {match.get('german_requirement')}): {job['title']}")
