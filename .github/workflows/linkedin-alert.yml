@@ -59,7 +59,14 @@ jobs:
           CANDIDATE_PROFILE: ${{ secrets.CANDIDATE_PROFILE }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JD_STORE_DIR: jd_archive
         run: python linkedin_alert.py
+
+      - name: Push archived JDs to job-hunt-data
+        if: steps.hours.outputs.active == 'true'
+        env:
+          JOB_HUNT_DATA_TOKEN: ${{ secrets.JOB_HUNT_DATA_TOKEN }}
+        run: python3 push_jds.py
 
       - name: Commit updated state
         if: steps.hours.outputs.active == 'true'
