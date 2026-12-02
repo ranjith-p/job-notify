@@ -43,15 +43,19 @@ def _store_dir() -> Path | None:
 
 
 def save_jd(*, job_id, title, company, location, url, source, score,
-            full_text) -> bool:
+            full_text, truncated=False) -> bool:
     """Write one scored job's full JD to <JD_STORE_DIR>/<job_id>.md.
 
     File format (identical to the scans' jd_texts files): header lines
     Job ID / Title / Company / Location / URL / Source / Captured, plus a
-    Score line only when `score` is a real int, then a blank line and the
-    JD body verbatim. Captured is the current Europe/Berlin time in ISO
-    format with offset. Files are write-once: an existing <job_id>.md is
-    never overwritten.
+    Score line only when `score` is a real int, plus a Truncated line
+    only when `truncated` is true — i.e. when `full_text` is not the
+    complete JD but a source snippet that could not be enriched (an
+    Adzuna API description that ends in "…"), so downstream tooling can
+    tell an honest snippet from a full text instead of trusting it
+    blindly. Then a blank line and the JD body verbatim. Captured is the
+    current Europe/Berlin time in ISO format with offset. Files are
+    write-once: an existing <job_id>.md is never overwritten.
 
     Returns True only when a new file was actually written. Never raises.
     """
@@ -82,6 +86,9 @@ def save_jd(*, job_id, title, company, location, url, source, score,
         # bug upstream, not a score worth recording.
         if isinstance(score, int) and not isinstance(score, bool):
             header.append(f"Score: {score}/10")
+        if truncated:
+            header.append("Truncated: yes (Adzuna API snippet only; "
+                          "full JD could not be fetched)")
         body = full_text if full_text.endswith("\n") else full_text + "\n"
         target.write_text("\n".join(header) + "\n\n" + body,
                           encoding="utf-8")

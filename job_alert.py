@@ -468,16 +468,147 @@ def detect_hard_german(text: str, before: int = 60, after: int = 40) -> str:
     return ""
 
 
+# Headers for the two fetch personalities used below. Adzuna's
+# /land/ad/ redirector 403s the bot User-Agent outright, and a browser
+# User-Agent alone is not enough either — it also wants an
+# Accept-Language header (measured Dec 2026: bot UA -> 403, browser UA
+# alone -> 403, browser UA + Accept-Language -> 200). Employer sites
+# vary: StepStone, for one, serves its JSON-LD page to the bot UA while
+# Akamai 403s the browser UA from datacenter IPs. So both personalities
+# are kept and tried in turn.
+_BOT_HEADERS = {"User-Agent": "Mozilla/5.0 (compatible; JobAlertBot/1.0)"}
+_BROWSER_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "de-DE,de;q=0.9,en;q=0.8",
+}
+
+# Adzuna's /land/ad/ redirector does not answer with an HTTP redirect:
+# it serves a small interstitial page ("Du wirst nun zu X
+# weitergeleitet") whose only pointer to the real posting is a
+# meta-refresh tag. requests does not follow those, so the target has
+# to be extracted and fetched explicitly.
+_META_REFRESH_RE = re.compile(
+    r'http-equiv=["\']refresh["\'][^>]*content=["\'][^"\']*?url=([^"\']+)',
+    re.IGNORECASE,
+)
+
+
+def _get_page(url: str, headers: dict):
+    """GET a page; return the Response, or None on any transport error."""
+    try:
+        return requests.get(url, headers=headers, timeout=15)
+    except Exception as exc:  # noqa: BLE001
+        print(f"DEBUG page fetch failed for {url}: {exc}", file=sys.stderr)
+        return None
+
+
+def _fetch_posting_page(url: str):
+    """
+    Fetch a posting page for enrich_description, working around the
+    walls measured in Dec 2026. Returns the best Response obtained, or
+    None when nothing came back at all.
+
+    Order of attempts: the bot headers first (they work for most
+    employer pages and for Adzuna /details/ pages); on a hard error the
+    browser headers (they are what Adzuna's /land/ad/ redirector
+    demands). A 404 response is KEPT rather than discarded: Adzuna's
+    /details/ pages serve the complete JD under a 404 status, so the
+    body still has to reach the extractor, which decides whether it is
+    really the JD (see _extract_full_text). If the page obtained is an
+    Adzuna meta-refresh interstitial, its target is fetched once (bot
+    headers first, browser headers as backup) and used instead when it
+    answers with a success status.
+    """
+    resp = _get_page(url, _BOT_HEADERS)
+    if resp is None or (resp.status_code >= 400 and resp.status_code != 404):
+        retry = _get_page(url, _BROWSER_HEADERS)
+        if retry is not None and (resp is None or retry.status_code < 400
+                                  or resp.status_code >= 400):
+            resp = retry
+    if resp is None:
+        return None
+
+    match = _META_REFRESH_RE.search(resp.text or "")
+    if match:
+        target = match.group(1).strip().replace("&amp;", "&")
+        if target and target != url:
+            target_resp = _get_page(target, _BOT_HEADERS)
+            if target_resp is None or target_resp.status_code >= 400:
+                retry = _get_page(target, _BROWSER_HEADERS)
+                if retry is not None and retry.status_code < 400:
+                    target_resp = retry
+            if target_resp is not None and target_resp.status_code < 400:
+                resp = target_resp
+    return resp
+
+
+def _extract_full_text(page_html: str, description: str, status_code: int):
+    """
+    Run the two extraction strategies over a fetched page. Returns
+    (full_text, scan_text): full_text is the extracted JD when the page
+    beats the API snippet, else None; scan_text is the text the German
+    scan should run over (the whole cleaned page when it is longer than
+    the snippet), or None when the page is unusable for scanning too.
+
+    Strategy 1: the page's JSON-LD JobPosting description. Strategy 2:
+    an anchored window of the cleaned page text (see
+    _extract_relevant_window). An error-status page (>= 400) only
+    counts when the snippet anchor is actually found on it — Adzuna's
+    /details/ pages serve the full JD under a 404, but a bare bot-wall
+    error page ("Zugriff verweigert", ~700 chars of country-picker
+    text) must never be mistaken for the JD just because it happens to
+    be longer than the snippet.
+    """
+    jsonld_desc = extract_jsonld_job_description(page_html)
+    if jsonld_desc and len(jsonld_desc) > len(description):
+        return jsonld_desc, jsonld_desc
+
+    text = _clean_html_fragment(page_html)
+    scan_text = text if len(text) > len(description) else description
+    anchor = description[50:150].strip() if len(description) > 150 else description.strip()
+    idx = text.find(anchor) if anchor else -1
+    if status_code >= 400 and idx == -1:
+        return None, None
+    candidate = _extract_relevant_window(text, idx, MAX_SCORING_CHARS)
+    if len(candidate) > len(description):
+        return candidate, scan_text
+    return None, scan_text
+
+
+def _adzuna_details_url(job: dict, url: str) -> str:
+    """
+    Adzuna's own details page for this job, on the same host as the
+    redirect URL. Adzuna serves the full JD there (sometimes under a
+    404 status) even when the employer's site JS-walls the fetch
+    entirely — measured Dec 2026 for postings whose redirect chain ends
+    at Appcast's JS-only click tracker or at HeyJobs' 202 challenge.
+    Returns "" when no details URL can be derived or it is the URL
+    already tried.
+    """
+    job_id = str(job.get("id", "") or "").strip()
+    match = re.match(r"(https?://[^/]+)", url or "")
+    if not job_id or not match:
+        return ""
+    details = f"{match.group(1)}/details/{job_id}"
+    return "" if details == url else details
+
+
 def enrich_description(job: dict) -> dict:
     """
     Return {"description": <text handed to the scorer>,
             "full_text": <the best complete JD text obtained this run>,
             "german_context": <focused German-mention excerpts, or ""
-            if none found anywhere on the full page>}.
+            if none found anywhere on the full page>,
+            "truncated": <True when full_text is still just the API
+            snippet and the snippet carries Adzuna's truncation mark>}.
 
     Adzuna's API 'description' field is frequently a truncated snippet —
     even when it LOOKS reasonably long, it can still cut off before
-    reaching requirements near the bottom of a posting. So we always
+    reaching requirements near the bottom of a posting. (The hard form
+    of the truncation is exactly 500 chars ending in "…".) So we always
     attempt to fetch the full posting page. When that succeeds,
     'full_text' is the complete JD: the page's JSON-LD JobPosting
     description when one is found, else an anchored extraction from the
@@ -489,9 +620,18 @@ def enrich_description(job: dict) -> dict:
     extract_german_mentions — decoupling the German check entirely from
     that token budget.
 
+    The fetch itself goes through _fetch_posting_page, which handles
+    Adzuna's UA wall and its meta-refresh interstitial; when the
+    redirect chain still yields nothing better than the snippet (some
+    target sites JS-wall plain HTTP clients entirely), Adzuna's own
+    /details/ page for the job is tried as a last resort.
+
     Falls back to the original snippet for every field on any failure —
     this must never raise, since a fetch failure shouldn't block scoring
-    or sending the job.
+    or sending the job. The fallback is no longer silent, though: when
+    the snippet that survives carries the truncation mark, 'truncated'
+    is True and the caller marks the archived JD as a snippet instead
+    of letting it masquerade as the full text.
     """
     description = job.get("description", "") or ""
     url = job.get("redirect_url", "")
@@ -504,7 +644,8 @@ def enrich_description(job: dict) -> dict:
     if not url:
         return {"description": description,
                 "full_text": full_text,
-                "german_context": extract_german_mentions(full_text_for_scan)}
+                "german_context": extract_german_mentions(full_text_for_scan),
+                "truncated": description.rstrip().endswith("…")}
 
     if "linkedin.com" in url.lower():
         # LinkedIn is known to block/limit non-browser traffic and often
@@ -517,43 +658,34 @@ def enrich_description(job: dict) -> dict:
               f"fetch may be blocked or return a login-walled preview")
 
     try:
-        resp = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; JobAlertBot/1.0)"},
-            timeout=15,
-        )
-        resp.raise_for_status()
+        resp = _fetch_posting_page(url)
+        if resp is not None:
+            found, scan = _extract_full_text(resp.text, description,
+                                             resp.status_code)
+            if scan is not None:
+                full_text_for_scan = scan
+            if found is not None:
+                full_text = found
+                print(f"DEBUG fetched full JD for '{job.get('title')}' "
+                      f"({len(full_text)} chars)")
 
-        jsonld_desc = extract_jsonld_job_description(resp.text)
-        if jsonld_desc and len(jsonld_desc) > len(description):
-            full_text_for_scan = jsonld_desc
-            full_text = jsonld_desc
-            print(f"DEBUG found JSON-LD JobPosting description for "
-                  f"'{job.get('title')}' ({len(full_text)} chars, "
-                  f"used in full for scoring and archiving)")
-        else:
-            # Strategy 2: anchor-based text extraction from the raw page.
-            text = _clean_html_fragment(resp.text)
-            full_text_for_scan = text if len(text) > len(description) else description
-
-
-            anchor = description[50:150].strip() if len(description) > 150 else description.strip()
-            idx = text.find(anchor) if anchor else -1
-
-            candidate = _extract_relevant_window(text, idx, MAX_SCORING_CHARS)
-            if idx != -1:
-                print(f"DEBUG anchor found for '{job.get('title')}' at index "
-                      f"{idx}; extracted anchored text prioritizing "
-                      f"requirements section ({len(candidate)} chars, "
-                      f"{len(full_text_for_scan)} chars scanned for German)")
-            else:
-                print(f"DEBUG anchor NOT found for '{job.get('title')}'; "
-                      f"extracted text from start of page ({len(candidate)} "
-                      f"chars, {len(full_text_for_scan)} chars scanned "
-                      f"for German)")
-
-            if len(candidate) > len(description):
-                full_text = candidate
+        if full_text == description:
+            # Last resort: Adzuna's own details page for this job. It
+            # serves the full JD even for postings whose employer site
+            # cannot be fetched by a plain HTTP client at all.
+            details_url = _adzuna_details_url(job, url)
+            if details_url:
+                resp = _fetch_posting_page(details_url)
+                if resp is not None:
+                    found, scan = _extract_full_text(resp.text, description,
+                                                     resp.status_code)
+                    if scan is not None:
+                        full_text_for_scan = scan
+                    if found is not None:
+                        full_text = found
+                        print(f"DEBUG fetched full JD for "
+                              f"'{job.get('title')}' from the Adzuna "
+                              f"details page ({len(full_text)} chars)")
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING full-JD fetch failed for '{job.get('title')}': {exc}",
               file=sys.stderr)
@@ -563,8 +695,10 @@ def enrich_description(job: dict) -> dict:
         scoring_text = _extract_relevant_window(full_text, 0, MAX_SCORING_CHARS)
     else:
         scoring_text = full_text
+    truncated = (full_text == description
+                 and description.rstrip().endswith("…"))
     return {"description": scoring_text, "full_text": full_text,
-            "german_context": german_context}
+            "german_context": german_context, "truncated": truncated}
 
 
 def format_posted_time(created: str) -> str:
@@ -1048,7 +1182,15 @@ def run() -> None:
         # Archive the full JD for every scored job — including ones the
         # German/score filters below are about to drop. Best-effort:
         # save_jd never raises and no-ops when JD archiving isn't
-        # configured for this run.
+        # configured for this run. When the full JD could not be fetched
+        # and only Adzuna's truncated snippet survives, the archive file
+        # is explicitly marked as truncated (and the run log says so) —
+        # a snippet must never masquerade as the complete JD downstream.
+        if enriched["truncated"]:
+            print(f"WARNING archiving TRUNCATED Adzuna snippet for "
+                  f"'{job.get('title')}' (job {job.get('id')}) — the full "
+                  f"JD could not be fetched; the archive file is marked "
+                  f"'Truncated: yes'", file=sys.stderr)
         jd_store.save_jd(
             job_id=str(job.get("id", "")),
             title=job.get("title", ""),
@@ -1058,6 +1200,7 @@ def run() -> None:
             source="adzuna",
             score=match.get("match_score"),
             full_text=full_text,
+            truncated=enriched["truncated"],
         )
 
         # Safety net: the small model sometimes reports "plus" although a
