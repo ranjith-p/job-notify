@@ -51,6 +51,13 @@ jobs:
         if: steps.hours.outputs.active == 'true'
         run: pip install -r requirements.txt
 
+      - name: Clone job-hunt-data for the heal queue
+        if: steps.hours.outputs.active == 'true'
+        env:
+          JOB_HUNT_DATA_TOKEN: ${{ secrets.JOB_HUNT_DATA_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${JOB_HUNT_DATA_TOKEN}@github.com/ranjith-p/job-hunt-data.git" job-hunt-data-heal
+
       - name: Run job alert script
         if: steps.hours.outputs.active == 'true'
         timeout-minutes: 25  # step-level, so the commit step below still runs
@@ -62,6 +69,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           JD_STORE_DIR: jd_archive
+          # Stamped snippet archives in the cloned job-hunt-data are
+          # retried at the start of the run (heal queue in
+          # job_alert.py); healed texts stage into jd_archive and
+          # push_jds.py carries them over in the next step.
+          JD_HEAL_DIR: job-hunt-data-heal/jd_texts
         run: python job_alert.py
 
       - name: Push archived JDs to job-hunt-data
