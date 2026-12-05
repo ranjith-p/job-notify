@@ -42,8 +42,39 @@ def _store_dir() -> Path | None:
     return None
 
 
+TRUNCATED_MARK = "Truncated: yes"
+
+
+def is_truncated_text(text: str) -> bool:
+    """True when an archive file's text carries the Truncated stamp."""
+    return TRUNCATED_MARK in text.split("\n\n", 1)[0]
+
+
+def read_archived_jd(path) -> dict | None:
+    """Parse one archive file into {headers, body, truncated}.
+
+    Returns None when the file cannot be read or has no header/body
+    split. The heal queue (job_alert) uses this to rebuild a fetchable
+    job from a stamped snippet file."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except OSError:
+        return None
+    head, sep, body = text.partition("\n\n")
+    if not sep:
+        return None
+    headers = {}
+    for line in head.splitlines():
+        if ": " in line:
+            key, value = line.split(": ", 1)
+            headers[key] = value
+    return {"headers": headers, "body": body.strip(),
+            "truncated": is_truncated_text(text)}
+
+
 def save_jd(*, job_id, title, company, location, url, source, score,
-            full_text, truncated=False) -> bool:
+            full_text, truncated=False, overwrite_truncated=False,
+            captured=None) -> bool:
     """Write one scored job's full JD to <JD_STORE_DIR>/<job_id>.md.
 
     File format (identical to the scans' jd_texts files): header lines
@@ -57,7 +88,14 @@ def save_jd(*, job_id, title, company, location, url, source, score,
     current Europe/Berlin time in ISO format with offset. Files are
     write-once: an existing <job_id>.md is never overwritten.
 
-    Returns True only when a new file was actually written. Never raises.
+    The single exception is healing: with `overwrite_truncated=True`
+    an existing file may be replaced, but only when it is stamped
+    Truncated, the new text is NOT truncated, and it is longer than
+    the body it replaces. That is how a snippet archived by a run
+    whose fetches were walled gets upgraded to the full JD by a
+    later retry, without weakening write-once for real full texts.
+
+    Returns True only when a file was actually written. Never raises.
     """
     try:
         store = _store_dir()
@@ -69,10 +107,20 @@ def save_jd(*, job_id, title, company, location, url, source, score,
         if not full_text or not full_text.strip():
             return False
         target = store / f"{job_id}.md"
+        if captured is None:
+            captured = datetime.now(ZoneInfo("Europe/Berlin")).isoformat(
+                timespec="seconds")
         if target.exists():
-            return False
-        captured = datetime.now(ZoneInfo("Europe/Berlin")).isoformat(
-            timespec="seconds")
+            if not overwrite_truncated or truncated:
+                return False
+            existing = read_archived_jd(target)
+            if (existing is None or not existing["truncated"]
+                    or len(full_text) <= len(existing["body"])):
+                return False
+            # A heal upgrades the body, not the posting's history:
+            # keep the original Captured time, so downstream arrival
+            # ordering still reflects when the job was first seen.
+            captured = existing["headers"].get("Captured", captured)
         header = [
             f"Job ID: {job_id}",
             f"Title: {title or ''}",

@@ -596,7 +596,21 @@ def _adzuna_details_url(job: dict, url: str) -> str:
     return "" if details == url else details
 
 
-def enrich_description(job: dict) -> dict:
+def _try_details_page(job: dict, url: str, description: str):
+    """Fetch Adzuna's own /details/ page for this job and extract
+    from it. Returns (found, scan) like _extract_full_text, or
+    (None, None) when no details URL can be derived or the fetch
+    came back empty."""
+    details_url = _adzuna_details_url(job, url)
+    if not details_url:
+        return None, None
+    resp = _fetch_posting_page(details_url)
+    if resp is None:
+        return None, None
+    return _extract_full_text(resp.text, description, resp.status_code)
+
+
+def enrich_description(job: dict, details_first: bool = False) -> dict:
     """
     Return {"description": <text handed to the scorer>,
             "full_text": <the best complete JD text obtained this run>,
@@ -658,34 +672,44 @@ def enrich_description(job: dict) -> dict:
               f"fetch may be blocked or return a login-walled preview")
 
     try:
-        resp = _fetch_posting_page(url)
-        if resp is not None:
-            found, scan = _extract_full_text(resp.text, description,
-                                             resp.status_code)
+        if details_first:
+            # Heal retries start from the details page: it is the
+            # surface that actually serves the JD for most postings,
+            # and the redirect chain has already failed once for
+            # this job by the time a retry happens.
+            found, scan = _try_details_page(job, url, description)
             if scan is not None:
                 full_text_for_scan = scan
             if found is not None:
                 full_text = found
                 print(f"DEBUG fetched full JD for '{job.get('title')}' "
+                      f"from the Adzuna details page "
                       f"({len(full_text)} chars)")
 
         if full_text == description:
+            resp = _fetch_posting_page(url)
+            if resp is not None:
+                found, scan = _extract_full_text(resp.text, description,
+                                                 resp.status_code)
+                if scan is not None:
+                    full_text_for_scan = scan
+                if found is not None:
+                    full_text = found
+                    print(f"DEBUG fetched full JD for '{job.get('title')}' "
+                          f"({len(full_text)} chars)")
+
+        if full_text == description and not details_first:
             # Last resort: Adzuna's own details page for this job. It
             # serves the full JD even for postings whose employer site
             # cannot be fetched by a plain HTTP client at all.
-            details_url = _adzuna_details_url(job, url)
-            if details_url:
-                resp = _fetch_posting_page(details_url)
-                if resp is not None:
-                    found, scan = _extract_full_text(resp.text, description,
-                                                     resp.status_code)
-                    if scan is not None:
-                        full_text_for_scan = scan
-                    if found is not None:
-                        full_text = found
-                        print(f"DEBUG fetched full JD for "
-                              f"'{job.get('title')}' from the Adzuna "
-                              f"details page ({len(full_text)} chars)")
+            found, scan = _try_details_page(job, url, description)
+            if scan is not None:
+                full_text_for_scan = scan
+            if found is not None:
+                full_text = found
+                print(f"DEBUG fetched full JD for "
+                      f"'{job.get('title')}' from the Adzuna "
+                      f"details page ({len(full_text)} chars)")
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING full-JD fetch failed for '{job.get('title')}': {exc}",
               file=sys.stderr)
@@ -699,6 +723,116 @@ def enrich_description(job: dict) -> dict:
                  and description.rstrip().endswith("…"))
     return {"description": scoring_text, "full_text": full_text,
             "german_context": german_context, "truncated": truncated}
+
+
+# ---------------------------------------------------------------------
+# Healing truncated archives
+#
+# A run whose fetches are walled (a bad-IP morning on the runner can
+# fail every stage for every posting, as on 2026-12-05, when all 19
+# archives landed as snippets) archives honest stamped snippets.
+# Two mechanisms upgrade them to full texts later: an in-run retry
+# after a pause, and a cross-run queue that retries snippet archives
+# left by earlier runs. Scoring is never redone - the Telegram
+# alert already went out; healing repairs the archive that
+# downstream tooling reads.
+
+HEAL_PER_RUN = 8
+HEAL_RETRY_DELAY_SECONDS = 45
+
+
+def _retry_truncated_this_run(truncated_jobs) -> None:
+    """One delayed second attempt, details page first, for jobs
+    this run could only archive as snippets. Rewrites the staged
+    archive via jd_store's heal overwrite. Never raises."""
+    if not truncated_jobs:
+        return
+    print(f"HEAL retrying {len(truncated_jobs)} truncated archive(s) "
+          f"after {HEAL_RETRY_DELAY_SECONDS}s (details page first)")
+    time.sleep(HEAL_RETRY_DELAY_SECONDS)
+    for job, match in truncated_jobs:
+        try:
+            enriched = enrich_description(job, details_first=True)
+            if enriched["truncated"]:
+                print(f"HEAL still truncated: '{job.get('title')}'")
+                continue
+            jd_store.save_jd(
+                job_id=str(job.get("id", "")),
+                title=job.get("title", ""),
+                company=(job.get("company") or {}).get(
+                    "display_name", ""),
+                location=(job.get("location") or {}).get(
+                    "display_name", ""),
+                url=job.get("redirect_url", ""),
+                source="adzuna",
+                score=(match or {}).get("match_score"),
+                full_text=enriched["full_text"],
+                truncated=False,
+                overwrite_truncated=True)
+            print(f"HEALED '{job.get('title')}' "
+                  f"({len(enriched['full_text'])} chars)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING heal retry failed for "
+                  f"'{job.get('title')}': {exc}", file=sys.stderr)
+        time.sleep(1)
+
+
+def heal_truncated_archives() -> None:
+    """Retry full-text fetches for snippet archives left by earlier
+    runs. The workflow clones job-hunt-data and points JD_HEAL_DIR
+    at its jd_texts/; each stamped file there is rebuilt into a job
+    (id, title, URL, snippet) and re-enriched, details page first.
+    Healed texts are staged via jd_store (original Captured kept)
+    for push_jds to carry over. Never raises."""
+    raw = os.environ.get("JD_HEAL_DIR", "").strip()
+    if not raw:
+        return
+    heal_dir = Path(raw)
+    if not heal_dir.is_dir():
+        print(f"HEAL JD_HEAL_DIR {raw!r} is not a directory - "
+              f"skipping", file=sys.stderr)
+        return
+    pending = []
+    for path in sorted(heal_dir.glob("*.md")):
+        archived = jd_store.read_archived_jd(path)
+        if archived and archived["truncated"]:
+            pending.append(archived)
+    if not pending:
+        return
+    print(f"HEAL {len(pending)} truncated archive(s) found; "
+          f"retrying up to {HEAL_PER_RUN} this run")
+    for archived in pending[:HEAL_PER_RUN]:
+        headers = archived["headers"]
+        job = {"id": headers.get("Job ID", ""),
+               "title": headers.get("Title", ""),
+               "redirect_url": headers.get("URL", ""),
+               "description": archived["body"]}
+        score = None
+        raw_score = headers.get("Score", "")
+        if raw_score.endswith("/10"):
+            try:
+                score = int(raw_score.split("/", 1)[0])
+            except ValueError:
+                score = None
+        try:
+            enriched = enrich_description(job, details_first=True)
+            if enriched["truncated"]:
+                print(f"HEAL still truncated: '{job['title']}'")
+                continue
+            jd_store.save_jd(
+                job_id=job["id"], title=job["title"],
+                company=headers.get("Company", ""),
+                location=headers.get("Location", ""),
+                url=job["redirect_url"], source="adzuna",
+                score=score, full_text=enriched["full_text"],
+                truncated=False,
+                captured=headers.get("Captured"))
+            print(f"HEALED '{job['title']}' "
+                  f"({len(enriched['full_text'])} chars)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING heal failed for '{job['title']}': {exc}",
+                  file=sys.stderr)
+        time.sleep(1)
 
 
 def format_posted_time(created: str) -> str:
@@ -1132,6 +1266,7 @@ def run() -> None:
     # actually got scored are ever sent, so MIN_MATCH_SCORE is never
     # bypassed by a job that merely failed to score.
     to_send = []
+    truncated_jobs = []
     stop_reason: str | None = None
     consecutive_failures = 0
     for job in candidates:
@@ -1191,6 +1326,7 @@ def run() -> None:
                   f"'{job.get('title')}' (job {job.get('id')}) — the full "
                   f"JD could not be fetched; the archive file is marked "
                   f"'Truncated: yes'", file=sys.stderr)
+            truncated_jobs.append((job, match))
         jd_store.save_jd(
             job_id=str(job.get("id", "")),
             title=job.get("title", ""),
@@ -1277,12 +1413,25 @@ def run() -> None:
     save_state(STATE_FILE, new_state)
     print(f"DEBUG state file now on disk: {STATE_FILE.read_text()}")
 
+    # State is saved and alerts are sent; only now give this run's
+    # truncated archives their delayed second fetch attempt, so a
+    # heal failure can never cost an alert or a state write.
+    try:
+        _retry_truncated_this_run(truncated_jobs)
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING in-run heal pass failed: {exc}",
+              file=sys.stderr)
+
     if funnel["new"] == 0:
         print("No new jobs this run.")
 
 
 def main() -> None:
     STATE_DIR.mkdir(exist_ok=True)
+    try:
+        heal_truncated_archives()
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING heal queue failed: {exc}", file=sys.stderr)
     try:
         run()
     except Exception as exc:  # noqa: BLE001

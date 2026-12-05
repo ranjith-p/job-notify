@@ -6,7 +6,9 @@ scored job's full JD into the local jd_archive/ directory during a run
 (see jd_store.py). This script is the second half of that pipeline: run
 by the workflows right after the alert script, it clones job-hunt-data,
 copies any jd_archive/*.md files that are not already in its jd_texts/
-directory, commits them, and pushes.
+directory, commits them, and pushes. One exception to the write-once
+rule: a staged full text replaces a target that is still a stamped
+Truncated snippet (the heal path - see _should_copy).
 
 Design rules:
 - Opt-in: without a JOB_HUNT_DATA_TOKEN environment variable this is a
@@ -57,6 +59,29 @@ def _git(args: list[str], cwd: Path, token: str) -> subprocess.CompletedProcess:
     return result
 
 
+def _should_copy(src: Path, dest: Path) -> str:
+    """Decide what to do with one staged archive file.
+
+    Returns "new" (no target yet), "heal" (the target is a stamped
+    Truncated snippet and the staged file is a longer full text:
+    the one sanctioned overwrite, mirroring jd_store's heal rule),
+    or "" (leave the target untouched - write-once)."""
+    if not dest.exists():
+        return "new"
+    try:
+        dest_text = dest.read_text(encoding="utf-8")
+        src_text = src.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    if "Truncated: yes" not in dest_text.split("\n\n", 1)[0]:
+        return ""
+    if "Truncated: yes" in src_text.split("\n\n", 1)[0]:
+        return ""
+    src_body = src_text.partition("\n\n")[2].strip()
+    dest_body = dest_text.partition("\n\n")[2].strip()
+    return "heal" if len(src_body) > len(dest_body) else ""
+
+
 def _push_with_retry(clone: Path, token: str) -> bool:
     """Push; on failure fetch + rebase once and retry. True on success."""
     if _git(["push", "origin", "HEAD:main"], cwd=clone, token=token).returncode == 0:
@@ -98,13 +123,18 @@ def main() -> int:
             jd_texts = clone / "jd_texts"
             jd_texts.mkdir(parents=True, exist_ok=True)
             copied = 0
+            healed = 0
             for src in files:
                 dest = jd_texts / src.name
-                if dest.exists():
+                action = _should_copy(src, dest)
+                if not action:
                     continue  # write-once, same rule as the archive itself
                 shutil.copyfile(src, dest)
-                copied += 1
-            if copied == 0:
+                if action == "heal":
+                    healed += 1
+                else:
+                    copied += 1
+            if copied == 0 and healed == 0:
                 print("push_jds: all archived JDs already exist in "
                       "job-hunt-data/jd_texts - nothing to push")
                 return 0
@@ -116,14 +146,18 @@ def main() -> int:
             if staged.returncode == 0:
                 print("push_jds: nothing staged after copy - nothing to push")
                 return 0
-            commit = _git(["commit", "-m", f"job-notify JDs: +{copied} new"],
+            msg = f"job-notify JDs: +{copied} new"
+            if healed:
+                msg += f", {healed} healed"
+            commit = _git(["commit", "-m", msg],
                           cwd=clone, token=token)
             if commit.returncode != 0:
                 print("push_jds: WARNING commit failed - skipping JD archive push this run")
                 return 0
 
             if _push_with_retry(clone, token):
-                print(f"push_jds: pushed {copied} new JD(s) to job-hunt-data/jd_texts")
+                print(f"push_jds: pushed {copied} new JD(s) and "
+                      f"{healed} healed JD(s) to job-hunt-data/jd_texts")
             else:
                 print("push_jds: WARNING push failed after rebase retry - "
                       "skipping JD archive push this run")
