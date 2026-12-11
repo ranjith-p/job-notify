@@ -349,6 +349,44 @@ def extract_jsonld_job_description(page_html: str) -> str | None:
     return None
 
 
+_ADP_BODY_RE = re.compile(
+    r'<section[^>]+class="[^"]*\badp-body\b[^"]*"[^>]*>(.*?)</section>',
+    re.DOTALL | re.IGNORECASE,
+)
+_AZ_DETAILS_RE = re.compile(r'window\["az_details"\]\s*=\s*')
+
+
+def extract_adzuna_details_description(page_html: str) -> str | None:
+    """Full JD from an Adzuna /details/<id> page, or None.
+
+    Measured 2026-12-11 on the 62 stamped truncated archives: the
+    details page carries the complete JD in a
+    <section class="adp-body ..."> block (60 of 62 recoverable this
+    way, median about 3,500 chars; the other 2 answer 410 Gone).
+    The same text is embedded as window["az_details"].description,
+    which is the fallback when the section markup changes. This is
+    far cleaner than the anchored page-text window, which also
+    sweeps in similar-jobs cards and the Adzuna footer.
+    """
+    match = _ADP_BODY_RE.search(page_html or "")
+    if match:
+        cleaned = _clean_html_fragment(match.group(1))
+        if cleaned:
+            return cleaned
+    match = _AZ_DETAILS_RE.search(page_html or "")
+    if match:
+        try:
+            data, _end = json.JSONDecoder().raw_decode(
+                page_html[match.end():].lstrip())
+        except (json.JSONDecodeError, ValueError):
+            data = None
+        if isinstance(data, dict) and data.get("description"):
+            cleaned = _clean_html_fragment(str(data["description"]))
+            if cleaned:
+                return cleaned
+    return None
+
+
 _REQUIREMENT_SECTION_MARKERS_RE = re.compile(
     r"\b(your profile|who you are|requirements|qualifications|what you bring|"
     r"must have|we\S{0,3} looking for|dein profil|ihr profil|anforderungen|"
@@ -497,11 +535,20 @@ _META_REFRESH_RE = re.compile(
 
 
 def _get_page(url: str, headers: dict):
-    """GET a page; return the Response, or None on any transport error."""
+    """GET a page; return the Response, or None on any transport error.
+
+    Every attempt is logged with its status (query string stripped,
+    redirect URLs carry tracking tokens) so a walled run is visible
+    in the Actions log as statuses, not just as truncated archives.
+    """
     try:
-        return requests.get(url, headers=headers, timeout=15)
+        resp = requests.get(url, headers=headers, timeout=15)
+        print(f"DEBUG fetch {url.split('?', 1)[0]} -> {resp.status_code} "
+              f"({len(resp.text or '')} chars)", file=sys.stderr)
+        return resp
     except Exception as exc:  # noqa: BLE001
-        print(f"DEBUG page fetch failed for {url}: {exc}", file=sys.stderr)
+        print(f"DEBUG page fetch failed for {url.split('?', 1)[0]}: {exc}",
+              file=sys.stderr)
         return None
 
 
@@ -511,10 +558,15 @@ def _fetch_posting_page(url: str):
     walls measured in Dec 2026. Returns the best Response obtained, or
     None when nothing came back at all.
 
-    Order of attempts: the bot headers first (they work for most
-    employer pages and for Adzuna /details/ pages); on a hard error the
-    browser headers (they are what Adzuna's /land/ad/ redirector
-    demands). A 404 response is KEPT rather than discarded: Adzuna's
+    Order of attempts: Adzuna's own hosts get the browser headers
+    first. Measured 2026-12-11: /land/ad/ answers 403 to both
+    personalities from some networks, and /details/ answers 403 to
+    the bot headers but 200 with the full JD to the browser headers,
+    so the bot attempt there is a wasted request against a wall.
+    Employer pages keep bot headers first (StepStone serves its
+    JSON-LD page to the bot UA while Akamai 403s the browser UA from
+    datacenter IPs), with browser headers as the retry on a hard
+    error. A 404 response is KEPT rather than discarded: Adzuna's
     /details/ pages serve the complete JD under a 404 status, so the
     body still has to reach the extractor, which decides whether it is
     really the JD (see _extract_full_text). If the page obtained is an
@@ -522,9 +574,15 @@ def _fetch_posting_page(url: str):
     headers first, browser headers as backup) and used instead when it
     answers with a success status.
     """
-    resp = _get_page(url, _BOT_HEADERS)
+    host_match = re.match(r"https?://([^/]+)", url or "")
+    host = host_match.group(1).lower() if host_match else ""
+    if "adzuna." in host:
+        first, second = _BROWSER_HEADERS, _BOT_HEADERS
+    else:
+        first, second = _BOT_HEADERS, _BROWSER_HEADERS
+    resp = _get_page(url, first)
     if resp is None or (resp.status_code >= 400 and resp.status_code != 404):
-        retry = _get_page(url, _BROWSER_HEADERS)
+        retry = _get_page(url, second)
         if retry is not None and (resp is None or retry.status_code < 400
                                   or resp.status_code >= 400):
             resp = retry
@@ -553,15 +611,21 @@ def _extract_full_text(page_html: str, description: str, status_code: int):
     scan should run over (the whole cleaned page when it is longer than
     the snippet), or None when the page is unusable for scanning too.
 
-    Strategy 1: the page's JSON-LD JobPosting description. Strategy 2:
-    an anchored window of the cleaned page text (see
-    _extract_relevant_window). An error-status page (>= 400) only
-    counts when the snippet anchor is actually found on it — Adzuna's
+    Strategy 1: the Adzuna details page's adp-body section (or its
+    az_details embed). Strategy 2: the page's JSON-LD JobPosting
+    description. Strategy 3: an anchored window of the cleaned page
+    text (see _extract_relevant_window). An error-status page
+    (>= 400) only counts when a structured description block is
+    present or the snippet anchor is actually found on it: Adzuna's
     /details/ pages serve the full JD under a 404, but a bare bot-wall
     error page ("Zugriff verweigert", ~700 chars of country-picker
     text) must never be mistaken for the JD just because it happens to
     be longer than the snippet.
     """
+    adp_desc = extract_adzuna_details_description(page_html)
+    if adp_desc and len(adp_desc) > len(description):
+        return adp_desc, adp_desc
+
     jsonld_desc = extract_jsonld_job_description(page_html)
     if jsonld_desc and len(jsonld_desc) > len(description):
         return jsonld_desc, jsonld_desc
@@ -572,7 +636,25 @@ def _extract_full_text(page_html: str, description: str, status_code: int):
     idx = text.find(anchor) if anchor else -1
     if status_code >= 400 and idx == -1:
         return None, None
-    candidate = _extract_relevant_window(text, idx, MAX_SCORING_CHARS)
+    # The anchor starts 50 chars into the snippet. Prefer the
+    # snippet's own opening words as the start; fall back to backing
+    # up from the anchor, snapped to a word boundary, instead of
+    # archiving a JD that begins mid-word.
+    start = idx
+    if idx > 0 and len(description) > 150:
+        opening = text.find(description[:40].strip())
+        if opening != -1:
+            start = opening
+        else:
+            start = max(0, idx - 60)
+            space = text.find(" ", start, idx)
+            if space != -1:
+                start = space + 1
+    candidate = _extract_relevant_window(text, start, MAX_SCORING_CHARS)
+    # Drop the Adzuna footer when the window ran into it.
+    footer = candidate.find("©")
+    if footer > len(description):
+        candidate = candidate[:footer].rstrip()
     if len(candidate) > len(description):
         return candidate, scan_text
     return None, scan_text
@@ -610,7 +692,7 @@ def _try_details_page(job: dict, url: str, description: str):
     return _extract_full_text(resp.text, description, resp.status_code)
 
 
-def enrich_description(job: dict, details_first: bool = False) -> dict:
+def enrich_description(job: dict, details_first: bool = True) -> dict:
     """
     Return {"description": <text handed to the scorer>,
             "full_text": <the best complete JD text obtained this run>,
@@ -634,11 +716,12 @@ def enrich_description(job: dict, details_first: bool = False) -> dict:
     extract_german_mentions — decoupling the German check entirely from
     that token budget.
 
-    The fetch itself goes through _fetch_posting_page, which handles
-    Adzuna's UA wall and its meta-refresh interstitial; when the
-    redirect chain still yields nothing better than the snippet (some
-    target sites JS-wall plain HTTP clients entirely), Adzuna's own
-    /details/ page for the job is tried as a last resort.
+    The details page is tried FIRST (details_first, the default since
+    2026-12-11): it serves the complete JD in its adp-body section,
+    while the /land/ad/ redirector 403s from some networks and the
+    employer target behind it may JS-wall plain HTTP clients. The
+    redirect chain is the fallback when the details page yields
+    nothing better than the snippet.
 
     Falls back to the original snippet for every field on any failure —
     this must never raise, since a fetch failure shouldn't block scoring
@@ -673,10 +756,8 @@ def enrich_description(job: dict, details_first: bool = False) -> dict:
 
     try:
         if details_first:
-            # Heal retries start from the details page: it is the
-            # surface that actually serves the JD for most postings,
-            # and the redirect chain has already failed once for
-            # this job by the time a retry happens.
+            # The details page is the surface that actually serves
+            # the JD for most postings (adp-body section).
             found, scan = _try_details_page(job, url, description)
             if scan is not None:
                 full_text_for_scan = scan
@@ -777,6 +858,29 @@ def _retry_truncated_this_run(truncated_jobs) -> None:
         time.sleep(1)
 
 
+def _heal_batch(pending, now_epoch=None):
+    """Pick this run's heal batch from the pending truncated archives.
+
+    Newest first (fresh postings are the ones downstream stats read),
+    rotated by a half-hour slot so a permanently unhealable head of
+    the queue (a posting that now answers 410 Gone) cannot block the
+    rest forever: the old code always retried the same first
+    HEAL_PER_RUN files in filename order, so two dead postings plus
+    a walled runner starved every newer archive behind them.
+    """
+    ordered = sorted(
+        pending,
+        key=lambda a: a["headers"].get("Captured", ""),
+        reverse=True)
+    if len(ordered) <= HEAL_PER_RUN:
+        return ordered
+    slot = int((now_epoch if now_epoch is not None else time.time())
+               // 1800)
+    offset = (slot * HEAL_PER_RUN) % len(ordered)
+    rotated = ordered[offset:] + ordered[:offset]
+    return rotated[:HEAL_PER_RUN]
+
+
 def heal_truncated_archives() -> None:
     """Retry full-text fetches for snippet archives left by earlier
     runs. The workflow clones job-hunt-data and points JD_HEAL_DIR
@@ -801,7 +905,7 @@ def heal_truncated_archives() -> None:
         return
     print(f"HEAL {len(pending)} truncated archive(s) found; "
           f"retrying up to {HEAL_PER_RUN} this run")
-    for archived in pending[:HEAL_PER_RUN]:
+    for archived in _heal_batch(pending):
         headers = archived["headers"]
         job = {"id": headers.get("Job ID", ""),
                "title": headers.get("Title", ""),
