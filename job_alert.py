@@ -202,6 +202,40 @@ _REQUIRE_TITLE_RE = re.compile("|".join(_REQUIRE_TITLE_PATTERNS), re.IGNORECASE)
 
 RECENT_ID_CAP = 2000
 
+# --- Run time budget ---------------------------------------------------
+# The workflow kills this script's step after 25 minutes. On
+# 2026-12-15 run #5507 hit that wall mid-scoring: alerts only send
+# after every candidate is scored and state only saves after that,
+# so the timeout cost the whole batch AND the next run faced the
+# same pile again. The script therefore budgets itself well inside
+# the step limit: scoring new candidates stops after
+# ALERT_BUDGET_SECONDS (the rest defer to the next run through the
+# existing cursor pinning, oldest first, so progress is never
+# lost), alerts and state then go out, and only then does healing
+# run, itself stopping by HEAL_DEADLINE_SECONDS. One in-flight job
+# can overrun its check by its fetch/score time, hence the wide
+# margins. Env overrides exist for tests and emergencies.
+_RUN_STARTED = time.monotonic()
+
+
+def _budget_seconds(env_name: str, default: int) -> int:
+    try:
+        return max(0, int(os.environ.get(env_name, "") or default))
+    except ValueError:
+        return default
+
+
+ALERT_BUDGET_SECONDS = _budget_seconds("ALERT_BUDGET_SECONDS", 900)
+HEAL_DEADLINE_SECONDS = _budget_seconds("HEAL_DEADLINE_SECONDS", 1200)
+
+
+def _elapsed_seconds() -> float:
+    return time.monotonic() - _RUN_STARTED
+
+
+def _past_deadline(limit_seconds: float) -> bool:
+    return _elapsed_seconds() >= limit_seconds
+
 # Results per page to pull each run (Adzuna max is 50)
 RESULTS_PER_PAGE = 50
 
@@ -830,8 +864,16 @@ def _retry_truncated_this_run(truncated_jobs) -> None:
         return
     print(f"HEAL retrying {len(truncated_jobs)} truncated archive(s) "
           f"after {HEAL_RETRY_DELAY_SECONDS}s (details page first)")
+    if _past_deadline(HEAL_DEADLINE_SECONDS):
+        print("HEAL skipping in-run retry: heal deadline reached; "
+              "the cross-run queue will retry these")
+        return
     time.sleep(HEAL_RETRY_DELAY_SECONDS)
     for job, match in truncated_jobs:
+        if _past_deadline(HEAL_DEADLINE_SECONDS):
+            print("HEAL stopping in-run retry: heal deadline "
+                  "reached; the cross-run queue will retry the rest")
+            return
         try:
             enriched = enrich_description(job, details_first=True)
             if enriched["truncated"]:
@@ -906,6 +948,10 @@ def heal_truncated_archives() -> None:
     print(f"HEAL {len(pending)} truncated archive(s) found; "
           f"retrying up to {HEAL_PER_RUN} this run")
     for archived in _heal_batch(pending):
+        if _past_deadline(HEAL_DEADLINE_SECONDS):
+            print("HEAL stopping: heal deadline reached; "
+                  "remaining archives retry next run")
+            return
         headers = archived["headers"]
         job = {"id": headers.get("Job ID", ""),
                "title": headers.get("Title", ""),
@@ -1377,6 +1423,13 @@ def run() -> None:
         if stop_reason:
             defer_or_drop(job, stop_reason)
             continue
+        if _past_deadline(ALERT_BUDGET_SECONDS):
+            stop_reason = (f"alert time budget "
+                           f"({ALERT_BUDGET_SECONDS}s) reached")
+            print(f"Deferring remaining jobs: {stop_reason} "
+                  f"after {funnel['groq_calls']} scored this run")
+            defer_or_drop(job, stop_reason)
+            continue
         if funnel["groq_calls"] >= MAX_JOBS_SCORED_PER_RUN:
             stop_reason = f"per-run scoring cap ({MAX_JOBS_SCORED_PER_RUN}) reached"
             print(f"Deferring remaining jobs: {stop_reason}")
@@ -1532,14 +1585,20 @@ def run() -> None:
 
 def main() -> None:
     STATE_DIR.mkdir(exist_ok=True)
-    try:
-        heal_truncated_archives()
-    except Exception as exc:  # noqa: BLE001
-        print(f"WARNING heal queue failed: {exc}", file=sys.stderr)
+    # Alerts first, healing second: healing used to run before the
+    # alert pass, so a slow heal queue ate the step's 25 minutes
+    # before a single alert was scored (run #5507, 2026-12-15).
+    # Healing is archive repair and can always wait a run; alerts
+    # cannot. Both passes are time-budgeted above, so the script
+    # exits cleanly inside the step limit either way.
     try:
         run()
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
+    try:
+        heal_truncated_archives()
+    except Exception as exc:  # noqa: BLE001
+        print(f"WARNING heal queue failed: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":
