@@ -52,6 +52,13 @@ jobs:
         if: steps.hours.outputs.active == 'true'
         run: pip install -r requirements.txt
 
+      - name: Clone job-hunt-data for JD heal queue
+        if: steps.hours.outputs.active == 'true'
+        env:
+          JOB_HUNT_DATA_TOKEN: ${{ secrets.JOB_HUNT_DATA_TOKEN }}
+        run: |
+          git clone --depth 1 "https://x-access-token:${JOB_HUNT_DATA_TOKEN}@github.com/ranjith-p/job-hunt-data.git" job-hunt-data-heal
+
       - name: Run LinkedIn alert script
         if: steps.hours.outputs.active == 'true'
         env:
@@ -60,6 +67,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           JD_STORE_DIR: jd_archive
+          # Stamped clipped LinkedIn archives in the cloned
+          # job-hunt-data are retried in full from the guest detail
+          # endpoint (heal queue in linkedin_alert.py); healed texts
+          # stage into jd_archive and push_jds.py carries them over.
+          JD_HEAL_DIR: job-hunt-data-heal/jd_texts
         run: python linkedin_alert.py
 
       - name: Push archived JDs to job-hunt-data
