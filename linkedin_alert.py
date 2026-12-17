@@ -848,12 +848,90 @@ def run() -> None:
         print("No new jobs this run.")
 
 
+
+HEAL_PER_RUN = 8
+
+
+def heal_truncated_archives() -> None:
+    """Retry full-text fetches for clipped LinkedIn archives.
+
+    The Muse hourly scans sometimes save a structured-extraction
+    summary instead of the verbatim JD, stamped Truncated. The
+    workflow clones job-hunt-data and points JD_HEAL_DIR at its
+    jd_texts/; each stamped LinkedIn file there is re-fetched in
+    full from the guest detail endpoint and staged via jd_store
+    (original Captured kept) for push_jds to carry over, replacing
+    the summary downstream. Mirrors the Adzuna heal queue in
+    job_alert.py. Never raises."""
+    raw = os.environ.get("JD_HEAL_DIR", "").strip()
+    if not raw:
+        return
+    heal_dir = Path(raw)
+    if not heal_dir.is_dir():
+        print(f"HEAL JD_HEAL_DIR {raw!r} is not a directory - "
+              f"skipping", file=sys.stderr)
+        return
+    pending = []
+    for path in sorted(heal_dir.glob("*.md")):
+        archived = jd_store.read_archived_jd(path)
+        if not archived or not archived["truncated"]:
+            continue
+        headers = archived["headers"]
+        if "linkedin.com" not in headers.get("URL", ""):
+            continue
+        pending.append(archived)
+    if not pending:
+        return
+    ordered = sorted(pending,
+                     key=lambda a: a["headers"].get("Captured", ""),
+                     reverse=True)
+    if len(ordered) > HEAL_PER_RUN:
+        slot = int(time.time() // 1800)
+        offset = (slot * HEAL_PER_RUN) % len(ordered)
+        ordered = (ordered[offset:] + ordered[:offset])[:HEAL_PER_RUN]
+    print(f"HEAL {len(pending)} truncated LinkedIn archive(s) found; "
+          f"retrying {len(ordered)} this run")
+    for archived in ordered:
+        headers = archived["headers"]
+        job_id = headers.get("Job ID", "")
+        title = headers.get("Title", "")
+        try:
+            full_text = fetch_job_full_text(job_id)
+            if len(full_text) < 1000 or len(full_text) <= len(archived["body"]):
+                print(f"HEAL still clipped: '{title}' "
+                      f"({len(full_text)} chars fetched)")
+                continue
+            score = None
+            raw_score = headers.get("Score", "")
+            if raw_score.endswith("/10"):
+                try:
+                    score = int(raw_score.split("/", 1)[0])
+                except ValueError:
+                    score = None
+            jd_store.save_jd(
+                job_id=job_id, title=title,
+                company=headers.get("Company", ""),
+                location=headers.get("Location", ""),
+                url=headers.get("URL", ""), source="linkedin",
+                score=score, full_text=full_text, truncated=False,
+                captured=headers.get("Captured"))
+            print(f"HEALED '{title}' ({len(full_text)} chars)")
+        except Exception as exc:  # noqa: BLE001
+            print(f"WARNING heal failed for '{title}': {exc}",
+                  file=sys.stderr)
+        time.sleep(1)
+
+
 def main() -> None:
     STATE_DIR.mkdir(exist_ok=True)
     try:
         run()
     except Exception as exc:  # noqa: BLE001
         print(f"ERROR: {exc}", file=sys.stderr)
+    try:
+        heal_truncated_archives()
+    except Exception as exc:  # noqa: BLE001
+        print(f"ERROR heal: {exc}", file=sys.stderr)
 
 
 if __name__ == "__main__":
