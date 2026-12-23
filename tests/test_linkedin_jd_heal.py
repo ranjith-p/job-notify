@@ -31,15 +31,16 @@ class LinkedInHealTest(unittest.TestCase):
         self.tmp.cleanup()
     def test_heals_clipped_linkedin_archive(self):
         full = "Full JD text. " * 200
-        with mock.patch.object(linkedin_alert, "fetch_job_full_text", return_value=full), \
+        with mock.patch.object(linkedin_alert, "fetch_job_details", return_value={"full_text": full, "apply_url": "https://example.com/apply/4502005606"}), \
              mock.patch.object(linkedin_alert.time, "sleep", lambda *_: None):
             linkedin_alert.heal_truncated_archives()
         out = (self.store / "4502005606.md").read_text()
         self.assertIn("Full JD text.", out)
         self.assertNotIn("Truncated: yes", out)
         self.assertIn("Captured: 2026-12-17T17:43:10+01:00", out)
+        self.assertIn("Apply URL: https://example.com/apply/4502005606", out)
     def test_short_fetch_stays_clipped(self):
-        with mock.patch.object(linkedin_alert, "fetch_job_full_text", return_value="tiny"), \
+        with mock.patch.object(linkedin_alert, "fetch_job_details", return_value={"full_text": "tiny", "apply_url": None}), \
              mock.patch.object(linkedin_alert.time, "sleep", lambda *_: None):
             linkedin_alert.heal_truncated_archives()
         self.assertFalse((self.store / "4502005606.md").exists())
