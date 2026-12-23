@@ -130,11 +130,11 @@ Every job that gets scored — including ones the filters drop — has its
 full job description archived as a Markdown file, destined for the
 separate [job-hunt-data](https://github.com/ranjith-p/job-hunt-data)
 repo, under `jd_texts/<job_id>.md`. Each file is a small header (job ID,
-title, company, location, URL, source, capture time, and the match
-score when one was produced) followed by the complete posting text, in
-the same format the LinkedIn scans use, so downstream tooling can
-consume the files unchanged. Files are write-once: a job that is
-already archived is never overwritten.
+title, company, location, URL, apply URL when captured, source, capture
+time, and the match score when one was produced) followed by the
+complete posting text, in the same format the LinkedIn scans use, so
+downstream tooling can consume the files unchanged. Files are
+write-once: a job that is already archived is never overwritten.
 
 It works in two halves. During a run, the alert scripts write the
 files into a local staging folder, `jd_archive/` (git-ignored, never

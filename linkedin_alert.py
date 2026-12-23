@@ -5,7 +5,9 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -330,6 +332,10 @@ def parse_job_cards(page_html: str) -> list[dict]:
                 "location": location,
                 "date": date,
                 "url": url or f"https://www.linkedin.com/jobs/view/{job_id}",
+                # Filled from the detail page during enrichment. The
+                # field is present on every job from collection onward;
+                # None means LinkedIn has not exposed a destination yet.
+                "apply_url": None,
             }
         )
     return results
@@ -400,22 +406,157 @@ def extract_div_content(page_html: str, class_name: str) -> str | None:
     return page_html[m.end():i - 6]
 
 
-def fetch_job_full_text(job_id: str) -> str:
-    """Fetch the LinkedIn detail page and return its cleaned full text (used
-    both as the description window source and as the corpus scanned for
-    German-language mentions). Returns "" on any failure - never raises."""
+class _ApplyControlParser(HTMLParser):
+    """Collect anchor/button controls with their visible text.
+
+    LinkedIn's guest detail fragment is server-rendered HTML, not JSON.
+    The apply destination, when LinkedIn exposes it to a guest, sits on
+    the primary Apply control or on the "Apply on company website" link
+    in the guest apply modal. Parsing controls structurally avoids
+    mistaking company, similar-job, or description links for it."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.controls: list[dict] = []
+        self._stack: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("a", "button"):
+            self._stack.append({
+                "tag": tag,
+                "attrs": {k.lower(): (v or "") for k, v in attrs},
+                "text_parts": [],
+            })
+
+    def handle_data(self, data):
+        if self._stack:
+            self._stack[-1]["text_parts"].append(data)
+
+    def handle_endtag(self, tag):
+        if not self._stack or self._stack[-1]["tag"] != tag:
+            return
+        control = self._stack.pop()
+        control["text"] = re.sub(
+            r"\s+", " ", " ".join(control.pop("text_parts"))).strip()
+        self.controls.append(control)
+
+
+def _external_apply_url(raw_url) -> str | None:
+    """Return a clean off-LinkedIn apply URL, or None.
+
+    Signed-in LinkedIn pages wrap the employer destination in a
+    /safety/go/?url=... redirect; guest markup may link to the employer
+    directly. Either way the stored field should be the destination,
+    never LinkedIn's tracking redirect or a sign-in/apply flow URL."""
+    if not raw_url:
+        return None
+    raw = html.unescape(str(raw_url)).strip().replace("\\/", "/")
+    if not raw:
+        return None
+    url = urljoin("https://www.linkedin.com/", raw)
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None
+    host = parsed.netloc.lower().split("@")[-1].split(":")[0]
+    if host == "linkedin.com" or host.endswith(".linkedin.com"):
+        if parsed.path.rstrip("/") == "/safety/go":
+            target = parse_qs(parsed.query).get("url", [None])[0]
+            return _external_apply_url(target) if target else None
+        return None
+    return url
+
+
+def extract_apply_url(page_html: str, job_url: str | None = None) -> str | None:
+    """Extract the separate apply_url field from a detail fragment.
+
+    External apply returns the employer/ATS destination. Explicit Easy
+    Apply returns the LinkedIn job URL, because the application stays
+    on LinkedIn. A generic guest Apply control that only leads to
+    sign-in exposes no employer destination, so it returns None rather
+    than inventing one."""
+    if not page_html:
+        return None
+
+    parser = _ApplyControlParser()
+    try:
+        parser.feed(page_html)
+    except Exception:  # noqa: BLE001 - malformed markup must not break a run
+        pass
+
+    candidates: list[tuple[int, int, str]] = []
+    for index, control in enumerate(parser.controls):
+        attrs = control["attrs"]
+        label = " ".join([
+            control.get("text", ""),
+            attrs.get("aria-label", ""),
+            attrs.get("title", ""),
+            attrs.get("data-tracking-control-name", ""),
+            attrs.get("class", ""),
+        ]).lower().replace("_", " ").replace("-", " ")
+        label = re.sub(r"\s+", " ", label)
+
+        external = None
+        for attr in ("href", "data-href", "data-url", "data-apply-url",
+                     "data-company-apply-url"):
+            external = _external_apply_url(attrs.get(attr))
+            if external:
+                break
+        if external and ("apply on company website" in label
+                         or "apply directly on company website" in label
+                         or "company website" in label):
+            candidates.append((0, index, external))
+        elif external and ("top card layout cta primary" in label
+                           or "apply" in label or "bewerben" in label):
+            candidates.append((1, index, external))
+        elif "easy apply" in label and job_url:
+            candidates.append((2, index, job_url))
+
+    if candidates:
+        return sorted(candidates)[0][2]
+
+    # Some LinkedIn payloads embed the employer destination in JSON
+    # rather than on the rendered control. Only explicit apply-url keys
+    # count; a bare company URL is not an application link.
+    embedded = re.search(
+        r'"(?:companyApplyUrl|externalApplyUrl|applyUrl|applicationUrl)"'
+        r'\s*:\s*"([^"]+)"',
+        page_html,
+    )
+    if embedded:
+        raw = embedded.group(1)
+        try:
+            raw = json.loads(f'"{raw}"')
+        except (TypeError, ValueError):
+            raw = raw.replace("\\u0026", "&")
+        return _external_apply_url(raw)
+    return None
+
+
+def fetch_job_details(job_id: str, job_url: str | None = None) -> dict:
+    """Fetch one guest detail fragment and return its full JD text plus
+    the separate apply_url field. One request serves both; no extra
+    LinkedIn traffic is added. Never raises."""
     resp = http_get_with_retry(f"{DETAIL_URL}/{job_id}")
     if resp is None:
-        return ""
+        return {"full_text": "", "apply_url": None}
+    apply_url = extract_apply_url(resp.text, job_url=job_url)
     desc_html = extract_div_content(resp.text, "show-more-less-html__markup") or extract_div_content(
         resp.text, "description__text"
     )
     if not desc_html:
-        return ""
+        return {"full_text": "", "apply_url": apply_url}
     with_breaks = re.sub(r"<\s*br\s*/?>", "\n", desc_html, flags=re.IGNORECASE)
     with_breaks = re.sub(r"</(p|li|ul|ol|div|h\d)>", "\n", with_breaks, flags=re.IGNORECASE)
     text = html.unescape(_strip_tags(with_breaks))
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+    return {
+        "full_text": re.sub(r"\n{3,}", "\n\n", text).strip(),
+        "apply_url": apply_url,
+    }
+
+
+def fetch_job_full_text(job_id: str) -> str:
+    """Backward-compatible wrapper returning only the cleaned full text."""
+    return fetch_job_details(job_id)["full_text"]
 
 
 # ---------------------------------------------------------------------------
@@ -482,15 +623,20 @@ def extract_german_mentions(text: str, context_chars: int = 150, max_mentions: i
 def enrich_description(job: dict) -> dict:
     """Return {"description": <windowed text for scoring>, "full_text":
     <the full fetched LinkedIn description, untruncated>, "german_context":
-    <focused German-mention excerpts, or "" if none found>}. Never raises -
-    falls back to empty strings on any fetch failure. The scoring window
-    is unchanged; "full_text" exists so the JD archive (jd_store) can
-    persist the complete posting instead of the window."""
-    full_text = fetch_job_full_text(job["id"])
+    <focused German-mention excerpts, or "" if none found>, "apply_url":
+    <employer destination, LinkedIn URL for Easy Apply, or None>}.
+    Never raises - falls back to empty strings/None on any fetch
+    failure. The scoring window is unchanged; "full_text" and
+    "apply_url" exist so the JD archive (jd_store) can persist the
+    complete posting and its separate apply field."""
+    details = fetch_job_details(job["id"], job_url=job.get("url"))
+    full_text = details["full_text"]
+    apply_url = details.get("apply_url")
+    job["apply_url"] = apply_url
     description = _extract_relevant_window(full_text, MAX_DESCRIPTION_CHARS) if full_text else ""
     german_context = extract_german_mentions(full_text)
     return {"description": description, "german_context": german_context,
-            "full_text": full_text}
+            "full_text": full_text, "apply_url": apply_url}
 
 
 
@@ -801,6 +947,7 @@ def run() -> None:
             company=job.get("company") or "",
             location=job.get("location") or "",
             url=job.get("url", ""),
+            apply_url=enriched.get("apply_url") or job.get("apply_url"),
             source="linkedin",
             score=match.get("match_score"),
             full_text=enriched.get("full_text", ""),
@@ -896,7 +1043,8 @@ def heal_truncated_archives() -> None:
         job_id = headers.get("Job ID", "")
         title = headers.get("Title", "")
         try:
-            full_text = fetch_job_full_text(job_id)
+            details = fetch_job_details(job_id, job_url=headers.get("URL"))
+            full_text = details["full_text"]
             if len(full_text) < 1000 or len(full_text) <= len(archived["body"]):
                 print(f"HEAL still clipped: '{title}' "
                       f"({len(full_text)} chars fetched)")
@@ -912,7 +1060,10 @@ def heal_truncated_archives() -> None:
                 job_id=job_id, title=title,
                 company=headers.get("Company", ""),
                 location=headers.get("Location", ""),
-                url=headers.get("URL", ""), source="linkedin",
+                url=headers.get("URL", ""),
+                apply_url=(details.get("apply_url")
+                           or headers.get("Apply URL")),
+                source="linkedin",
                 score=score, full_text=full_text, truncated=False,
                 captured=headers.get("Captured"))
             print(f"HEALED '{title}' ({len(full_text)} chars)")

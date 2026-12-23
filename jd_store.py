@@ -74,11 +74,12 @@ def read_archived_jd(path) -> dict | None:
 
 def save_jd(*, job_id, title, company, location, url, source, score,
             full_text, truncated=False, overwrite_truncated=False,
-            captured=None) -> bool:
+            captured=None, apply_url=None) -> bool:
     """Write one scored job's full JD to <JD_STORE_DIR>/<job_id>.md.
 
     File format (identical to the scans' jd_texts files): header lines
-    Job ID / Title / Company / Location / URL / Source / Captured, plus a
+    Job ID / Title / Company / Location / URL / Apply URL (only when
+    captured) / Source / Captured, plus a
     Score line only when `score` is a real int, plus a Truncated line
     only when `truncated` is true — i.e. when `full_text` is not the
     complete JD but a source snippet that could not be enriched (an
@@ -121,15 +122,21 @@ def save_jd(*, job_id, title, company, location, url, source, score,
             # keep the original Captured time, so downstream arrival
             # ordering still reflects when the job was first seen.
             captured = existing["headers"].get("Captured", captured)
+            if not apply_url:
+                apply_url = existing["headers"].get("Apply URL")
         header = [
             f"Job ID: {job_id}",
             f"Title: {title or ''}",
             f"Company: {company or ''}",
             f"Location: {location or ''}",
             f"URL: {url or ''}",
+        ]
+        if apply_url:
+            header.append(f"Apply URL: {apply_url}")
+        header.extend([
             f"Source: {source}",
             f"Captured: {captured}",
-        ]
+        ])
         # bool is a subclass of int - a True/False "score" would be a
         # bug upstream, not a score worth recording.
         if isinstance(score, int) and not isinstance(score, bool):
