@@ -5,7 +5,9 @@ import re
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 import requests
 
@@ -326,6 +328,10 @@ def fetch_jobs(location: str | None) -> list[dict]:
             job_id = str(job.get("id"))
             if job_id and job_id not in seen_ids:
                 seen_ids.add(job_id)
+                # Separate apply field, filled during enrichment.
+                # Present on every job from collection onward; None
+                # means no destination has been captured yet.
+                job.setdefault("apply_url", None)
                 merged.append(job)
         time.sleep(0.3)  # be polite to Adzuna's rate limits
 
@@ -568,7 +574,7 @@ _META_REFRESH_RE = re.compile(
 )
 
 
-def _get_page(url: str, headers: dict):
+def _get_page(url: str, headers: dict, timeout: int = 15):
     """GET a page; return the Response, or None on any transport error.
 
     Every attempt is logged with its status (query string stripped,
@@ -576,7 +582,7 @@ def _get_page(url: str, headers: dict):
     in the Actions log as statuses, not just as truncated archives.
     """
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
+        resp = requests.get(url, headers=headers, timeout=timeout)
         print(f"DEBUG fetch {url.split('?', 1)[0]} -> {resp.status_code} "
               f"({len(resp.text or '')} chars)", file=sys.stderr)
         return resp
@@ -635,6 +641,130 @@ def _fetch_posting_page(url: str):
             if target_resp is not None and target_resp.status_code < 400:
                 resp = target_resp
     return resp
+
+
+class _AnchorParser(HTMLParser):
+    """Collect anchors with visible text, for the Adzuna Apply link."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.anchors: list[dict] = []
+        self._stack: list[dict] = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            self._stack.append({
+                "attrs": {k.lower(): (v or "") for k, v in attrs},
+                "text_parts": [],
+            })
+
+    def handle_data(self, data):
+        if self._stack:
+            self._stack[-1]["text_parts"].append(data)
+
+    def handle_endtag(self, tag):
+        if tag != "a" or not self._stack:
+            return
+        anchor = self._stack.pop()
+        anchor["text"] = re.sub(
+            r"\s+", " ", " ".join(anchor.pop("text_parts"))).strip()
+        self.anchors.append(anchor)
+
+
+def _url_host(url: str) -> str:
+    return (urlparse(url or "").netloc or "").lower().split("@")[-1].split(":")[0]
+
+
+def _is_adzuna_url(url: str) -> bool:
+    host = _url_host(url)
+    return host == "adzuna.de" or host.endswith(".adzuna.de") \
+        or ".adzuna." in host or host.startswith("adzuna.")
+
+
+def _clean_final_url(url: str) -> str:
+    """Drop obvious click-tracking parameters from a resolved apply
+    destination, keeping everything that might identify the posting."""
+    parsed = urlparse(url)
+    kept = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_")
+            and k.lower() not in ("gclid", "fbclid", "msclkid")]
+    return urlunparse(parsed._replace(query=urlencode(kept)))
+
+
+def extract_adzuna_apply_href(page_html: str, base_url: str) -> str | None:
+    """The signed Adzuna Apply href from a details page, or None.
+
+    Measured 2026-12-23 on three fresh postings: the details page
+    carries two identical "Apply for this job" anchors whose href is
+    a signed /land/ad/<id>?aztt=... redirect. The bare /land/ad/<id>
+    without the signed parameters answers Page not found, so the
+    href must be kept whole until it is resolved."""
+    if not page_html:
+        return None
+    parser = _AnchorParser()
+    try:
+        parser.feed(page_html)
+    except Exception:  # noqa: BLE001 - malformed markup must not break a run
+        pass
+    fallback = None
+    for anchor in parser.anchors:
+        href = html.unescape(anchor["attrs"].get("href", "")).strip()
+        if not href:
+            continue
+        label = " ".join([
+            anchor.get("text", ""),
+            anchor["attrs"].get("aria-label", ""),
+            anchor["attrs"].get("title", ""),
+        ]).lower()
+        if "apply" not in label and "bewerben" not in label:
+            continue
+        absolute = urljoin(base_url, href)
+        if "/land/ad/" in urlparse(absolute).path:
+            return absolute
+        if fallback is None and urlparse(absolute).scheme in ("http", "https"):
+            fallback = absolute
+    return fallback
+
+
+def _resolve_apply_url(apply_href: str | None) -> str | None:
+    """Resolve a signed Adzuna apply href to its final destination.
+
+    The signed href is a temporary ticket: Adzuna checks it, then
+    redirects (HTTP or meta-refresh interstitial) to the board or
+    employer posting. Storing the ticket itself would expire, so
+    follow it once and store where it lands. Bounded: at most two
+    short requests for the Adzuna hop, plus one for a meta-refresh
+    target. Any wall falls back to the signed href, which still
+    works as an apply route while its token is fresh. Never raises."""
+    if not apply_href:
+        return None
+    if not _is_adzuna_url(apply_href):
+        return _clean_final_url(apply_href)
+    if "/land/ad/" not in urlparse(apply_href).path \
+            or not urlparse(apply_href).query:
+        # A bare /land/ad/<id> is a known 404; do not spend a
+        # request proving it again.
+        return None
+    for headers in (_BROWSER_HEADERS, _BOT_HEADERS):
+        resp = _get_page(apply_href, headers, timeout=8)
+        if resp is None:
+            continue
+        final_url = getattr(resp, "url", "") or ""
+        if final_url and not _is_adzuna_url(final_url):
+            return _clean_final_url(final_url)
+        match = _META_REFRESH_RE.search(resp.text or "")
+        if match:
+            target = match.group(1).strip().replace("&amp;", "&")
+            target = urljoin(apply_href, target)
+            if target and not _is_adzuna_url(target):
+                target_resp = _get_page(target, _BOT_HEADERS, timeout=8)
+                target_final = getattr(target_resp, "url", "") or ""
+                if target_final and not _is_adzuna_url(target_final):
+                    return _clean_final_url(target_final)
+                return _clean_final_url(target)
+        if resp.status_code < 400:
+            break
+    return apply_href
 
 
 def _extract_full_text(page_html: str, description: str, status_code: int):
@@ -714,16 +844,20 @@ def _adzuna_details_url(job: dict, url: str) -> str:
 
 def _try_details_page(job: dict, url: str, description: str):
     """Fetch Adzuna's own /details/ page for this job and extract
-    from it. Returns (found, scan) like _extract_full_text, or
-    (None, None) when no details URL can be derived or the fetch
-    came back empty."""
+    from it. Returns (found, scan, apply_href): found/scan like
+    _extract_full_text, plus the signed Apply href from the same
+    page. (None, None, None) when no details URL can be derived or
+    the fetch came back empty."""
     details_url = _adzuna_details_url(job, url)
     if not details_url:
-        return None, None
+        return None, None, None
     resp = _fetch_posting_page(details_url)
     if resp is None:
-        return None, None
-    return _extract_full_text(resp.text, description, resp.status_code)
+        return None, None, None
+    found, scan = _extract_full_text(resp.text, description,
+                                     resp.status_code)
+    apply_href = extract_adzuna_apply_href(resp.text, details_url)
+    return found, scan, apply_href
 
 
 def enrich_description(job: dict, details_first: bool = True) -> dict:
@@ -733,7 +867,9 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
             "german_context": <focused German-mention excerpts, or ""
             if none found anywhere on the full page>,
             "truncated": <True when full_text is still just the API
-            snippet and the snippet carries Adzuna's truncation mark>}.
+            snippet and the snippet carries Adzuna's truncation mark>,
+            "apply_url": <resolved final apply destination, the signed
+            Adzuna apply href when resolution was walled, or None>}.
 
     Adzuna's API 'description' field is frequently a truncated snippet —
     even when it LOOKS reasonably long, it can still cut off before
@@ -771,12 +907,15 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
     # fails entirely — better than no German check at all.
     full_text_for_scan = description
     full_text = description
+    apply_href = None
+    apply_url = job.get("apply_url")
 
     if not url:
         return {"description": description,
                 "full_text": full_text,
                 "german_context": extract_german_mentions(full_text_for_scan),
-                "truncated": description.rstrip().endswith("…")}
+                "truncated": description.rstrip().endswith("…"),
+                "apply_url": apply_url}
 
     if "linkedin.com" in url.lower():
         # LinkedIn is known to block/limit non-browser traffic and often
@@ -792,7 +931,8 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
         if details_first:
             # The details page is the surface that actually serves
             # the JD for most postings (adp-body section).
-            found, scan = _try_details_page(job, url, description)
+            found, scan, apply_href = _try_details_page(
+                job, url, description)
             if scan is not None:
                 full_text_for_scan = scan
             if found is not None:
@@ -804,6 +944,14 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
         if full_text == description:
             resp = _fetch_posting_page(url)
             if resp is not None:
+                final_url = getattr(resp, "url", "") or ""
+                if final_url and not _is_adzuna_url(final_url):
+                    # The redirect chain already landed on the
+                    # destination; that landing page is apply_url,
+                    # no extra resolution request needed.
+                    apply_url = _clean_final_url(final_url)
+                elif apply_href is None:
+                    apply_href = extract_adzuna_apply_href(resp.text, url)
                 found, scan = _extract_full_text(resp.text, description,
                                                  resp.status_code)
                 if scan is not None:
@@ -817,7 +965,10 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
             # Last resort: Adzuna's own details page for this job. It
             # serves the full JD even for postings whose employer site
             # cannot be fetched by a plain HTTP client at all.
-            found, scan = _try_details_page(job, url, description)
+            found, scan, details_apply_href = _try_details_page(
+                job, url, description)
+            if apply_href is None:
+                apply_href = details_apply_href
             if scan is not None:
                 full_text_for_scan = scan
             if found is not None:
@@ -825,6 +976,12 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
                 print(f"DEBUG fetched full JD for "
                       f"'{job.get('title')}' from the Adzuna "
                       f"details page ({len(full_text)} chars)")
+
+        if not apply_url:
+            if apply_href is None and "/land/ad/" in urlparse(url).path:
+                apply_href = url
+            if apply_href:
+                apply_url = _resolve_apply_url(apply_href)
     except Exception as exc:  # noqa: BLE001
         print(f"WARNING full-JD fetch failed for '{job.get('title')}': {exc}",
               file=sys.stderr)
@@ -836,8 +993,10 @@ def enrich_description(job: dict, details_first: bool = True) -> dict:
         scoring_text = full_text
     truncated = (full_text == description
                  and description.rstrip().endswith("…"))
+    job["apply_url"] = apply_url
     return {"description": scoring_text, "full_text": full_text,
-            "german_context": german_context, "truncated": truncated}
+            "german_context": german_context, "truncated": truncated,
+            "apply_url": apply_url}
 
 
 # ---------------------------------------------------------------------
@@ -887,6 +1046,7 @@ def _retry_truncated_this_run(truncated_jobs) -> None:
                 location=(job.get("location") or {}).get(
                     "display_name", ""),
                 url=job.get("redirect_url", ""),
+                apply_url=enriched.get("apply_url") or job.get("apply_url"),
                 source="adzuna",
                 score=(match or {}).get("match_score"),
                 full_text=enriched["full_text"],
@@ -956,6 +1116,7 @@ def heal_truncated_archives() -> None:
         job = {"id": headers.get("Job ID", ""),
                "title": headers.get("Title", ""),
                "redirect_url": headers.get("URL", ""),
+               "apply_url": headers.get("Apply URL"),
                "description": archived["body"]}
         score = None
         raw_score = headers.get("Score", "")
@@ -973,7 +1134,10 @@ def heal_truncated_archives() -> None:
                 job_id=job["id"], title=job["title"],
                 company=headers.get("Company", ""),
                 location=headers.get("Location", ""),
-                url=job["redirect_url"], source="adzuna",
+                url=job["redirect_url"],
+                apply_url=(enriched.get("apply_url")
+                           or headers.get("Apply URL")),
+                source="adzuna",
                 score=score, full_text=enriched["full_text"],
                 truncated=False,
                 captured=headers.get("Captured"))
@@ -1490,6 +1654,7 @@ def run() -> None:
             company=(job.get("company") or {}).get("display_name", ""),
             location=(job.get("location") or {}).get("display_name", ""),
             url=job.get("redirect_url", ""),
+            apply_url=enriched.get("apply_url") or job.get("apply_url"),
             source="adzuna",
             score=match.get("match_score"),
             full_text=full_text,
