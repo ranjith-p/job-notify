@@ -202,6 +202,57 @@ class HealQueueTests(unittest.TestCase):
                          "https://www.adzuna.de/land/ad/1234567890")
         self.assertEqual(job["description"], SNIPPET)
 
+    def test_scan_summary_is_not_an_adzuna_heal_candidate(self):
+        # LinkedIn scan summary: Truncated stamp, no Source header,
+        # LinkedIn URL. The Adzuna queue must never retry it; that
+        # cross-contamination overwrote archives with login-wall
+        # text and starved real Adzuna snippets (2027-01-02).
+        scan_file = (
+            "Job ID: 4507903487\nTitle: Product Owner\n"
+            "Company: BWI GmbH\nLocation: Berlin\n"
+            "URL: https://www.linkedin.com/jobs/view/4507903487/\n"
+            "Captured: 2027-01-02T15:52:53+01:00\n"
+            "Truncated: yes (browser structured extraction only; "
+            "full JD not captured)\n\nNOTE: summary only.\n")
+        (self.heal_dir / "4507903487.md").write_text(
+            scan_file, encoding="utf-8")
+        self.job_alert.heal_truncated_archives()
+        # Only the genuine Adzuna snippet was re-fetched and healed.
+        self.assertEqual(len(self.seen), 1)
+        self.assertEqual(self.seen[0][0]["id"], "1234567890")
+        self.assertFalse((self.store / "4507903487.md").exists())
+
+    def test_login_wall_fetch_does_not_replace_archive(self):
+        wall = ("LinkedIn: Log In or Sign Up Skip to main content "
+                "Agree & Join LinkedIn Welcome to your professional "
+                "community " + "Sign in " * 200)
+
+        def fake_enrich(job, details_first=False):
+            self.seen.append((job, details_first))
+            return {"description": wall, "full_text": wall,
+                    "german_context": "", "truncated": False}
+        self.job_alert.enrich_description = fake_enrich
+        self.job_alert.heal_truncated_archives()
+        self.assertFalse((self.store / "1234567890.md").exists())
+
+    def test_extract_rejects_login_wall_page(self):
+        wall_html = ("<html><body>LinkedIn: Log In or Sign Up "
+                     "Welcome to your professional community "
+                     + "Sign in with email " * 100
+                     + "</body></html>")
+        found, scan = self.job_alert._extract_full_text(
+            wall_html, SNIPPET, 200)
+        self.assertIsNone(found)
+        self.assertIsNone(scan)
+        german_wall = ("<html><body>Werden Sie Mitglied oder "
+                       "loggen Sie sich ein, um Ihren nächsten Job "
+                       "zu finden " + "Einloggen " * 100
+                       + "</body></html>")
+        found, scan = self.job_alert._extract_full_text(
+            german_wall, SNIPPET, 200)
+        self.assertIsNone(found)
+        self.assertIsNone(scan)
+
 
 if __name__ == "__main__":
     unittest.main()
