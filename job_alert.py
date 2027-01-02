@@ -354,6 +354,25 @@ def _clean_html_fragment(raw: str) -> str:
     return _WHITESPACE_RE.sub(" ", text).strip()
 
 
+# LinkedIn serves its login wall (English or German) to plain HTTP
+# clients. That boilerplate is longer than most snippets, so without
+# this guard the anchored-window extractor mistook it for the full
+# JD and the heal queue overwrote honest Truncated archives with
+# sign-in text (measured 2027-01-02). Login-wall text is never a JD.
+_LOGIN_WALL_MARKERS = (
+    "Log In or Sign Up",
+    "Welcome to your professional community",
+    "Agree & Join LinkedIn",
+    "Werden Sie Mitglied oder loggen Sie sich ein",
+    "Mitglied werden, um sich für die Position",
+)
+
+
+def _is_login_wall(text: str) -> bool:
+    return bool(text) and any(marker in text
+                              for marker in _LOGIN_WALL_MARKERS)
+
+
 def extract_jsonld_job_description(page_html: str) -> str | None:
     """
     Many job boards — including JS-rendered ones like StepStone, where the
@@ -787,14 +806,19 @@ def _extract_full_text(page_html: str, description: str, status_code: int):
     be longer than the snippet.
     """
     adp_desc = extract_adzuna_details_description(page_html)
-    if adp_desc and len(adp_desc) > len(description):
+    if (adp_desc and len(adp_desc) > len(description)
+            and not _is_login_wall(adp_desc)):
         return adp_desc, adp_desc
 
     jsonld_desc = extract_jsonld_job_description(page_html)
-    if jsonld_desc and len(jsonld_desc) > len(description):
+    if (jsonld_desc and len(jsonld_desc) > len(description)
+            and not _is_login_wall(jsonld_desc)):
         return jsonld_desc, jsonld_desc
 
     text = _clean_html_fragment(page_html)
+    if _is_login_wall(text):
+        # A sign-in wall is not the posting, however long it is.
+        return None, None
     scan_text = text if len(text) > len(description) else description
     anchor = description[50:150].strip() if len(description) > 150 else description.strip()
     idx = text.find(anchor) if anchor else -1
@@ -1101,8 +1125,23 @@ def heal_truncated_archives() -> None:
     pending = []
     for path in sorted(heal_dir.glob("*.md")):
         archived = jd_store.read_archived_jd(path)
-        if archived and archived["truncated"]:
-            pending.append(archived)
+        if not archived or not archived["truncated"]:
+            continue
+        # Adzuna heal candidates only: this queue must never retry
+        # LinkedIn scan summaries (no Source header, LinkedIn URL).
+        # Those belong to linkedin_alert.py's guest-endpoint heal;
+        # fetching them here returns the LinkedIn login wall, which
+        # overwrote archives and starved real Adzuna snippets
+        # (measured 2027-01-02).
+        headers = archived["headers"]
+        url = headers.get("URL", "")
+        host_match = re.match(r"https?://([^/]+)", url)
+        host = host_match.group(1).lower() if host_match else ""
+        if headers.get("Source", "").strip().lower() != "adzuna":
+            continue
+        if "adzuna." not in host:
+            continue
+        pending.append(archived)
     if not pending:
         return
     print(f"HEAL {len(pending)} truncated archive(s) found; "
@@ -1127,7 +1166,10 @@ def heal_truncated_archives() -> None:
                 score = None
         try:
             enriched = enrich_description(job, details_first=True)
-            if enriched["truncated"]:
+            if (enriched["truncated"]
+                    or _is_login_wall(enriched["full_text"])
+                    or len(enriched["full_text"])
+                    <= len(archived["body"])):
                 print(f"HEAL still truncated: '{job['title']}'")
                 continue
             jd_store.save_jd(

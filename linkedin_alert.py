@@ -1045,6 +1045,15 @@ def heal_truncated_archives() -> None:
         try:
             details = fetch_job_details(job_id, job_url=headers.get("URL"))
             full_text = details["full_text"]
+            # A login wall is never the JD, however long it is.
+            if any(marker in full_text for marker in (
+                    "Log In or Sign Up",
+                    "Welcome to your professional community",
+                    "Agree & Join LinkedIn",
+                    "Werden Sie Mitglied oder loggen Sie sich ein",
+                    "Mitglied werden, um sich für die Position")):
+                print(f"HEAL still clipped (login wall): '{title}'")
+                continue
             if len(full_text) < 1000 or len(full_text) <= len(archived["body"]):
                 print(f"HEAL still clipped: '{title}' "
                       f"({len(full_text)} chars fetched)")
